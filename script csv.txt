@@ -1,0 +1,72 @@
+# ===================================================================
+#           SCRIPT DE TEST POUR LA CRÉATION D'UTILISATEURS EN MASSE
+# ===================================================================
+
+# --- Variables de configuration ---
+$csvPath = "C:\Scripts\utilisateurs.csv"
+$domainName = "sete.local" # On a besoin du nom de domaine pour construire le chemin des OUs
+$defaultPassword = ConvertTo-SecureString "Azerty123." -AsPlainText -Force # Mot de passe par défaut pour tous les nouveaux
+
+# --- Début de la logique de création ---
+Write-Host "--- Démarrage du script de test : Création des utilisateurs ---" -ForegroundColor Yellow
+
+# On vérifie d'abord si le fichier CSV existe
+if (-not (Test-Path $csvPath)) {
+    Write-Error "Le fichier CSV est introuvable à l'emplacement '$csvPath'. Arrêt du script."
+    # On arrête le script si le fichier n'est pas là pour éviter une pluie d'erreurs.
+    return 
+}
+
+# On importe le contenu du fichier CSV. Chaque ligne devient un objet dans PowerShell.
+# Le paramètre -Delimiter peut être utile si votre CSV utilise des points-virgules.
+try {
+    $usersToCreate = Import-Csv -Path $csvPath
+}
+catch {
+    Write-Error "Impossible de lire ou d'importer le fichier CSV. Vérifiez son format et son contenu."
+    return
+}
+
+
+Write-Host "Fichier CSV chargé. Début du traitement de $($usersToCreate.Count) utilisateur(s)."
+
+# On commence la boucle : pour chaque utilisateur trouvé dans le fichier...
+foreach ($user in $usersToCreate) {
+    # On récupère les infos de l'utilisateur en cours de traitement de manière propre
+    $identifiant = $user.Identifiant.Trim() # .Trim() enlève les espaces inutiles au début ou à la fin
+    $prenom = $user.Prenom.Trim()
+    $nom = $user.Nom.Trim()
+    $ou = $user.OU.Trim()
+    
+    # On construit le chemin complet de l'OU (le 'Distinguished Name')
+    # On divise le nom de domaine pour le formater en DC=sete,DC=local
+    $dcParts = "DC=" + $domainName.Replace(".", ",DC=")
+    $ouPath = "OU=$ou,$dcParts"
+
+    # On vérifie si l'utilisateur n'existe pas déjà pour éviter les erreurs
+    if (Get-ADUser -Filter {sAMAccountName -eq $identifiant}) {
+        Write-Host "L'utilisateur '$identifiant' existe déjà. Ignoré." -ForegroundColor Cyan
+    }
+    else {
+        # Si l'utilisateur n'existe pas, on le crée
+        Write-Host "Création de l'utilisateur '$identifiant' dans l'OU '$ou'..."
+        try {
+            New-ADUser -Name "$prenom $nom" `
+                       -GivenName $prenom `
+                       -Surname $nom `
+                       -SamAccountName $identifiant `
+                       -Path $ouPath `
+                       -AccountPassword $defaultPassword `
+                       -Enabled $true `
+                       -ChangePasswordAtLogon $true `
+                       -ErrorAction Stop # Si la création échoue, on saute dans le bloc 'catch'
+                       
+            Write-Host "Utilisateur '$identifiant' créé avec succès." -ForegroundColor Green
+        }
+        catch {
+            Write-Warning "Échec de la création de l'utilisateur '$identifiant'. Erreur : $($_.Exception.Message)"
+        }
+    }
+}
+
+Write-Host "--- Fin du script de test. ---" -ForegroundColor Yellow

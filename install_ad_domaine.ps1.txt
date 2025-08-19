@@ -1,0 +1,189 @@
+#================================================================================
+# PHASE 1 : CONFIGURATION INITIALE DU SERVEUR (AVANT REDÉMARRAGE)
+#================================================================================
+
+# --- VARIABLES DE CONFIGURATION (Modifiez tout ici) ---
+# --- Réseau ---
+$InterfaceName    = "Ethernet" # IMPORTANT: Trouvez le bon nom avec Get-NetAdapter
+$IPAddress        = "192.168.10.10"
+$SubnetPrefix     = 24 # Équivaut au masque 255.255.255.0
+$Gateway          = "192.168.10.1"
+$DnsServer        = "127.0.0.1" # Le DC sera son propre serveur DNS
+
+# --- Identité du serveur et du domaine ---
+$NewComputerName  = "WIN-1MNNBL6LE8P"
+$DomainName       = "sete.local" # Nom de domaine FQDN
+$NetbiosName      = "SETE"       # Nom NetBIOS (généralement la première partie du nom de domaine)
+
+# --- Mot de passe (pour l'admin de restauration AD et les nouveaux utilisateurs) ---
+# Dans un vrai script, on utiliserait des méthodes plus sécurisées pour gérer les mots de passe.
+$SafeModePassword = ConvertTo-SecureString "Azerty1" -AsPlainText -Force
+$UserPassword     = ConvertTo-SecureString "Azerty1" -AsPlainText -Force
+
+# --- Structure Active Directory ---
+$OUList           = "Direction", "Technique", "Administratif"
+$AdminUserName    = "adm.jdupont"
+$StandardUserName = "j.durand"
+$GroupName        = "GRP_Techniciens"
+
+# --- Partage de fichiers ---
+$SharePath        = "C:\Partages\Data_Technique"
+$ShareName        = "Data_Technique"
+
+# --- GPO ---
+$GPOName          = "GPO_SETE_Restrictions_Communes"
+
+# --- FIN DES VARIABLES ---
+
+Write-Host "--- Étape 1: Configuration de l'adresse IP statique ---" -ForegroundColor Green
+# Vérifie si la carte réseau existe
+$netAdapter = Get-NetAdapter -Name $InterfaceName -ErrorAction SilentlyContinue
+if ($netAdapter) {
+    New-NetIPAddress -InterfaceAlias $InterfaceName -IPAddress $IPAddress -PrefixLength $SubnetPrefix -DefaultGateway $Gateway
+    Set-DnsClientServerAddress -InterfaceAlias $InterfaceName -ServerAddresses $DnsServer
+    Write-Host "Configuration IP appliquée à $InterfaceName."
+} else {
+    Write-Host "ERREUR: La carte réseau '$InterfaceName' n'a pas été trouvée. Vérifiez le nom et relancez." -ForegroundColor Red
+    exit
+}
+
+Write-Host "--- Étape 2: Renommage de l'ordinateur ---" -ForegroundColor Green
+Rename-Computer -NewName $NewComputerName -Force
+
+Write-Host "*** ACTION REQUISE ***" -ForegroundColor Yellow
+Write-Host "Le serveur a été configuré et renommé. Il doit maintenant REDÉMARRER."
+Write-Host "Après le redémarrage, connectez-vous et exécutez la PHASE 2 de ce script."
+# La ligne suivante peut redémarrer automatiquement la machine. À utiliser avec prudence.
+# Restart-Computer -Force
+
+#================================================================================
+# FIN DE LA PHASE 1
+#================================================================================
+
+
+#================================================================================
+# PHASE 2 : INSTALLATION ET PROMOTION (APRÈS LE PREMIER REDÉMARRAGE)
+#================================================================================
+
+# Il faut relancer le bloc de variables si vous ouvrez un nouveau terminal PowerShell.
+# (Recopiez le bloc de variables ici si vous séparez le script en deux fichiers)
+
+Write-Host "--- Étape 3: Installation des rôles AD DS et DNS ---" -ForegroundColor Green
+Install-WindowsFeature -Name AD-Domain-Services, DNS -IncludeManagementTools
+
+Write-Host "--- Étape 4: Promotion en Contrôleur de Domaine ---" -ForegroundColor Green
+# C'est l'étape la plus critique. Elle installera la forêt AD.
+Install-ADDSForest `
+    -DomainName $DomainName `
+    -DomainNetbiosName $NetbiosName `
+    -DomainMode WinThreshold `
+    -ForestMode WinThreshold `
+    -DatabasePath "C:\Windows\NTDS" `
+    -LogPath "C:\Windows\NTDS" `
+    -SysvolPath "C:\Windows\SYSVOL" `
+    -InstallDns `
+    -Force `
+    -NoRebootOnCompletion # On gère le redémarrage manuellement
+
+Write-Host "*** ACTION REQUISE ***" -ForegroundColor Yellow
+Write-Host "La promotion du contrôleur de domaine est terminée. Un redémarrage est OBLIGATOIRE."
+Write-Host "Après le redémarrage, connectez-vous au DOMAINE (ex: SETE\Administrateur) et exécutez la PHASE 3."
+# Restart-Computer -Force
+
+#================================================================================
+# FIN DE LA PHASE 2
+#================================================================================
+
+
+#================================================================================
+# PHASE 3 : CONFIGURATION DE L'ENVIRONNEMENT AD (APRÈS PROMOTION)
+#================================================================================
+
+# Il faut relancer le bloc de variables si vous ouvrez un nouveau terminal PowerShell.
+
+# Vérification : on s'assure que le module AD est bien disponible
+if (-not (Get-Module ActiveDirectory)) {
+    Write-Host "Module Active Directory non trouvé. Importation..." -ForegroundColor Cyan
+    Import-Module ActiveDirectory
+}
+
+Write-Host "--- Étape 5: Création des Unités d'Organisation (OU) ---" -ForegroundColor Green
+foreach ($ou in $OUList) {
+    New-ADOrganizationalUnit -Name $ou -Path "DC=$($DomainName.Split('.')[0]),DC=$($DomainName.Split('.')[1])"
+    Write-Host "OU '$ou' créée."
+}
+
+Write-Host "--- Étape 6: Création des utilisateurs et des groupes ---" -ForegroundColor Green
+# Création des utilisateurs
+$ouPathTechnique = "OU=Technique,DC=$($DomainName.Split('.')[0]),DC=$($DomainName.Split('.')[1])"
+New-ADUser -Name $AdminUserName -AccountPassword $UserPassword -Enabled $true -Path $ouPathTechnique
+New-ADUser -Name $StandardUserName -AccountPassword $UserPassword -Enabled $true -Path $ouPathTechnique
+Write-Host "Utilisateurs '$AdminUserName' et '$StandardUserName' créés."
+
+# Création du groupe
+New-ADGroup -Name $GroupName -GroupScope Global -GroupCategory Security -Path $ouPathTechnique
+Write-Host "Groupe '$GroupName' créé."
+
+# Ajout d'un membre au groupe
+Add-ADGroupMember -Identity $GroupName -Members $AdminUserName, $StandardUserName
+Write-Host "Utilisateurs ajoutés au groupe '$GroupName'."
+
+Write-Host "--- Étape 7: Création du dossier partagé ---" -ForegroundColor Green
+try {
+    # Créer le répertoire physique
+    New-Item -Path $SharePath -ItemType Directory -Force | Out-Null
+    Write-Host "Répertoire '$SharePath' créé."
+
+    # ---CONFIGURATION DES PERMISSIONS NTFS ---
+    Write-Host "Application des permissions NTFS..."
+    $acl = Get-Acl $SharePath
+    # On retire l'héritage pour partir sur une base propre
+    $acl.SetAccessRuleProtection($true, $false) 
+    # Règle pour le groupe Techniciens
+    $ruleTechniciens = New-Object System.Security.AccessControl.FileSystemAccessRule("$NetbiosName\$GroupName", "Modify", "ContainerInherit, ObjectInherit", "None", "Allow")
+    # Règle pour les Admins
+    $ruleAdmins = New-Object System.Security.AccessControl.FileSystemAccessRule("$NetbiosName\Admins du domaine", "FullControl", "ContainerInherit, ObjectInherit", "None", "Allow")
+    $acl.SetAccessRule($ruleTechniciens)
+    $acl.SetAccessRule($ruleAdmins)
+    Set-Acl -Path $SharePath -AclObject $acl
+    Write-Host "Permissions NTFS accordées à '$GroupName' et 'Admins du domaine'." -ForegroundColor Cyan
+
+    # --- PARTIE SMB ---
+    # Créer le partage simple
+    New-SmbShare -Name $ShareName -Path $SharePath
+    Write-Host "Partage '$ShareName' créé."
+    Write-Host "IMPORTANT : Le chemin réseau (UNC) à utiliser dans la GPO est : \\$NewComputerName\$ShareName" -ForegroundColor White -BackgroundColor DarkGreen
+
+    # ---AJOUT DES PERMISSIONS SMB POUR LE GROUPE ---
+    Grant-SmbShareAccess -Name $ShareName -AccountName "$NetbiosName\$GroupName" -AccessRight Change -Force
+    Write-Host "Permission de partage 'Change' accordée au groupe '$GroupName'." -ForegroundColor Cyan
+    
+    # Donner le contrôle total aux admins
+    Grant-SmbShareAccess -Name $ShareName -AccountName "$NetbiosName\Admins du domaine" -AccessRight Full -Force
+    Write-Host "Permission 'FullAccess' accordée au groupe 'Admins du domaine'."
+
+    # Retirer la permission par défaut "Tout le monde" pour sécuriser le partage.    
+    Revoke-SmbShareAccess -Name $ShareName -AccountName "Tout le monde" -Force
+    Write-Host "Permission par défaut pour 'Tout le monde' révoquée."
+    
+    Write-Host "Configuration du partage '$ShareName' terminée avec succès."
+}
+catch {
+    Write-Error "Une erreur critique est survenue durant la configuration du partage : $($_.Exception.Message)"
+}
+
+Write-Host "--- Étape 8: Création et configuration d'une GPO ---" -ForegroundColor Green
+# Crée une GPO vide et la lie à la racine du domaine
+New-GPO -Name $GPOName | New-GPLink -Target "dc=sete,dc=local" -Enforced Yes
+Write-Host "GPO '$GPOName' créée et liée au domaine."
+
+# Configure un paramètre dans la GPO (Exemple : interdire l'accès au panneau de configuration)
+Set-GPRegistryValue -Name $GPOName -Key "HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer" -ValueName "NoControlPanel" -Type DWord -Value 1
+Write-Host "La GPO a été configurée pour bloquer le panneau de configuration."
+
+Write-Host "--- Étape 9: Configuration du Pare-feu (POUR LABO UNIQUEMENT) ---" -ForegroundColor Green
+Write-Host "Désactivation de tous les profils du Pare-feu Windows..." -ForegroundColor Yellow
+Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False
+Write-Host "Pare-feu désactivé." -ForegroundColor Red
+
+Write-Host "--- CONFIGURATION TERMINÉE ---" -ForegroundColor Green
